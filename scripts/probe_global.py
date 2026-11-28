@@ -33,6 +33,7 @@ SECD_FIELDS = ["prccd", "prchd", "prcld", "cshtrd", "cshoc"]
 FUNDA_KEYS = ["gvkey", "datadate", "fyear", "indfmt", "datafmt", "consol", "popsrc", "curcd"]
 SECD_KEYS = ["gvkey", "iid", "datadate", "curcdd", "fic"]
 DEFAULT_WORDS = ["ZHIPU", "KNOWLEDGE ATLAS", "Z.AI", "SENSETIME", "MINIMAX", "IFLYTEK", "IFLY TEK"]
+DEFAULT_GVKEYS = ["370385"]  # Z AI CO LTD (Zhipu, HKEX 02513): its g_company name is "Z AI", which no name search on ZHIPU / Z.AI matched
 DEFAULT_TICS = ["2513", "02513", "20", "0020", "100", "0100", "002230"]
 FY_FROM, FY_TO = 2021, 2025
 SAFE = re.compile(r"^[A-Za-z0-9.\-^ ]{1,40}$")
@@ -125,6 +126,7 @@ def field_check(cols: list[str] | None, wanted: list[str], table: str, log) -> N
 def main(argv=None, db=None, out="data/global_probe.txt", raw="data/raw") -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--words", nargs="*", default=DEFAULT_WORDS, help="company-name words (ILIKE)")
+    ap.add_argument("--gvkeys", nargs="*", default=DEFAULT_GVKEYS, help="gvkeys added to the matched companies")
     ap.add_argument("--tics", nargs="*", default=DEFAULT_TICS, help="exchange tickers tried in g_secd (HK tickers are numeric)")
     ap.add_argument("--extract", action="store_true", help="also write the g_funda / g_secd rows of the matched companies to data/raw")
     ap.add_argument("--ipo-from", default="2025-12-15", help="IPO window start for the unknown-name search (Zhipu listed in January 2026)")
@@ -178,6 +180,12 @@ def main(argv=None, db=None, out="data/global_probe.txt", raw="data/raw") -> int
     else:
         log("\n## 3. COMPANY SEARCH skipped: g_company not readable")
 
+    if a.gvkeys:
+        gvkeys = sorted(set(gvkeys) | set(check_safe(a.gvkeys, "gvkeys")))
+        if ok[COMPANY]:
+            log(f"\n## 3a. gvkeys added by --gvkeys: {' '.join(a.gvkeys)}")
+            ex = try_sql(db, f"select gvkey, conm, conml, loc, fic, ipodate, costat from {COMPANY} where gvkey in ({', '.join(repr(g) for g in a.gvkeys)})")
+            log("  " + ex if isinstance(ex, str) else ("\n".join(fmt_frame(ex)) if len(ex) else "  not in g_company"))
     if ok[COMPANY]:
         log(f"\n## 3b. IPOs in {COMPANY} between {a.ipo_from} and {a.ipo_to} (China / Hong Kong): finds a company whose name is not known")
         check_safe([a.ipo_from, a.ipo_to], "ipo window")
