@@ -32,7 +32,7 @@ SECURITY = f"{LIB}.g_security"
 SECD_FIELDS = ["prccd", "prchd", "prcld", "cshtrd", "cshoc"]
 FUNDA_KEYS = ["gvkey", "datadate", "fyear", "indfmt", "datafmt", "consol", "popsrc", "curcd"]
 SECD_KEYS = ["gvkey", "iid", "datadate", "curcdd", "fic"]
-DEFAULT_WORDS = ["ZHIPU", "KNOWLEDGE ATLAS", "Z.AI", "HUAZHANG", "SENSETIME", "MINIMAX", "IFLYTEK", "IFLY TEK"]
+DEFAULT_WORDS = ["ZHIPU", "KNOWLEDGE ATLAS", "Z.AI", "SENSETIME", "MINIMAX", "IFLYTEK", "IFLY TEK"]
 DEFAULT_TICS = ["2513", "02513", "20", "0020", "100", "0100", "002230"]
 FY_FROM, FY_TO = 2021, 2025
 SAFE = re.compile(r"^[A-Za-z0-9.\-^ ]{1,40}$")
@@ -127,6 +127,8 @@ def main(argv=None, db=None, out="data/global_probe.txt", raw="data/raw") -> int
     ap.add_argument("--words", nargs="*", default=DEFAULT_WORDS, help="company-name words (ILIKE)")
     ap.add_argument("--tics", nargs="*", default=DEFAULT_TICS, help="exchange tickers tried in g_secd (HK tickers are numeric)")
     ap.add_argument("--extract", action="store_true", help="also write the g_funda / g_secd rows of the matched companies to data/raw")
+    ap.add_argument("--ipo-from", default="2025-12-15", help="IPO window start for the unknown-name search (Zhipu listed in January 2026)")
+    ap.add_argument("--ipo-to", default="2026-02-15")
     ap.add_argument("--since", default="2024-01-01", help="first datadate of the --extract g_secd file")
     a = ap.parse_args(argv)
     if db is None:
@@ -175,6 +177,23 @@ def main(argv=None, db=None, out="data/global_probe.txt", raw="data/raw") -> int
             gvkeys = sorted({str(g) for g in co["gvkey"]})
     else:
         log("\n## 3. COMPANY SEARCH skipped: g_company not readable")
+
+    if ok[COMPANY]:
+        log(f"\n## 3b. IPOs in {COMPANY} between {a.ipo_from} and {a.ipo_to} (China / Hong Kong): finds a company whose name is not known")
+        check_safe([a.ipo_from, a.ipo_to], "ipo window")
+        ipo = try_sql(db, f"select gvkey, conm, conml, loc, fic, ipodate, costat from {COMPANY} where ipodate between '{a.ipo_from}' "
+                          f"and '{a.ipo_to}' and (loc in ('CHN', 'HKG') or fic in ('CHN', 'HKG')) order by ipodate, conm")
+        log("  " + ipo if isinstance(ipo, str) else ("\n".join(fmt_frame(ipo)) if len(ipo) else "  none"))
+    if ok[NAMES]:
+        log(f"\n## 3c. {NAMES} (former names): {' '.join(a.words)}")
+        nm = try_sql(db, "select * from " + NAMES + " where " + " or ".join(f"conm ilike '%%{w}%%'" for w in check_safe(a.words, "words")) + " limit 40")
+        log("  " + nm if isinstance(nm, str) else ("\n".join(fmt_frame(nm)) if len(nm) else "  none"))
+    if ok[SECD]:
+        log(f"\n## 3d. {SECD} securities named like the words, datadate >= 2025-12-01 (g_secd has conm)")
+        sn = try_sql(db, "select gvkey, iid, conm, exchg, curcdd, min(datadate) as first_date, max(datadate) as last_date from " + SECD +
+                         " where datadate >= '2025-12-01' and datadate <= current_date and (" +
+                         " or ".join(f"conm ilike '%%{w}%%'" for w in a.words) + ") group by gvkey, iid, conm, exchg, curcdd order by conm, iid")
+        log("  " + sn if isinstance(sn, str) else ("\n".join(fmt_frame(sn)) if len(sn) else "  none"))
 
     pairs: list[tuple[str, str]] = []
     log(f"\n## 4. SECURITIES: {SECURITY} (matched gvkeys, or tickers {' '.join(a.tics)}), then {SECD} date ranges")
