@@ -114,6 +114,41 @@ def columns(db, table: str, log) -> list[str] | None:
     return cols or None
 
 
+ANALYST_RE = r"ptg|target|recomm|recd|estimate|analyst|broker|consensus|ibes|ibs"
+SCHEMA_RE = r"ibes|tr_|refinitiv|lseg|factset|fds|ciq|capiq|broker|analyst|estim|zacks|visible"
+
+
+def access_map(db, log) -> None:
+    """Settle in one run whether ANY analyst-target / recommendation data is readable, and where it lives."""
+    log("\n## ACCESS MAP")
+    sc = try_sql(db, "select n.nspname as schema, has_schema_privilege(n.oid, 'USAGE') as usage_ok from pg_namespace n "
+                     f"where n.nspname ~* '{SCHEMA_RE}' order by 1")
+    log("  schemas whose name looks like I/B/E/S, Refinitiv, FactSet, Capital IQ, estimates (usage_ok = may read):")
+    log("  " + sc if isinstance(sc, str) else "\n".join(fmt_frame(sc, "    ")))
+    views = try_sql(db, "select c.relname as view, cast(obj_description(c.oid) is not null as boolean) as has_comment from pg_class c "
+                        "join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'ibes' and c.relkind in ('v', 'r', 'm') order by 1")
+    if isinstance(views, str):
+        log("  ibes relations: " + views)
+        return
+    log(f"  ibes relations ({len(views)}): real `select * limit 1` on each:")
+    ok, bad = [], {}
+    for v in views["view"]:
+        r = try_sql(db, f"select * from ibes.{v} limit 1")
+        if isinstance(r, str):
+            m = re.search(r"permission denied for schema (\w+)", r)
+            bad.setdefault(m.group(1) if m else r[:80], []).append(v)
+        else:
+            ok.append(v)
+    log("    readable: " + (" ".join(ok) or "none"))
+    for why, vs in bad.items():
+        log(f"    denied ({why}): {' '.join(vs)}")
+    other = try_sql(db, "select n.nspname as schema, c.relname as relation, c.relkind as kind from pg_class c join pg_namespace n on n.oid = c.relnamespace "
+                        f"where c.relkind in ('r', 'v', 'm') and has_schema_privilege(n.oid, 'USAGE') and n.nspname not in ('ibes', 'pg_catalog', 'information_schema') "
+                        f"and c.relname ~* '{ANALYST_RE}' order by 1, 2 limit 120")
+    log("  readable-schema relations elsewhere whose name looks like targets / recommendations / estimates (first 120):")
+    log("  " + other if isinstance(other, str) else ("\n".join(fmt_frame(other, "    ")) if len(other) else "    none"))
+
+
 def main(argv=None, db=None, out="data/ibes_probe.txt", raw="data/raw") -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--names", nargs="*", default=DEFAULT_NAMES)
@@ -121,6 +156,7 @@ def main(argv=None, db=None, out="data/ibes_probe.txt", raw="data/raw") -> int:
     ap.add_argument("--sedols", nargs="*", default=[], help="extra SEDOLs (the Global one is looked up automatically)")
     ap.add_argument("--isins", nargs="*", default=[])
     ap.add_argument("--gvkey", default=GVKEY, help="Compustat Global gvkey whose SEDOL / ISIN are used as cross-check keys")
+    ap.add_argument("--access-only", action="store_true", help="only map access: every ibes view, the schemas behind them, and any other analyst / target / estimate relation you may read")
     ap.add_argument("--from", dest="start", default="2026-01-01", help="first announce date exported")
     ap.add_argument("--since", default="2025-10-01", help="first announce date of the identity search")
     a = ap.parse_args(argv)
@@ -137,6 +173,12 @@ def main(argv=None, db=None, out="data/ibes_probe.txt", raw="data/raw") -> int:
     try_sql(db, "set statement_timeout = 90000")
     log(f"# I/B/E/S probe {dt.date.today()}   names: {' | '.join(a.names)}   tickers: {' '.join(a.tickers)}   export from {a.start}")
 
+    if a.access_only:
+        access_map(db, log)
+        p = pathlib.Path(out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n".join(lines) + "\n")
+        return 0
     log("\n## 1. TABLES AND PERMISSION")
     cat = try_sql(db, "select c.relname as tbl, c.relkind as kind, cast(c.reltuples as bigint) as approx_rows, has_schema_privilege(n.oid, 'USAGE') as usage_ok, "
                       "has_table_privilege(c.oid, 'SELECT') as select_ok from pg_class c join pg_namespace n on n.oid = c.relnamespace "

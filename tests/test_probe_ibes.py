@@ -57,3 +57,10 @@ def test_full_run(tmp_path):
     assert sorted(p["estimid"]) == ["BROKA", "BROKB"] and set(p["ticker"]) == {"ZAI1"}
     r = pd.read_csv(tmp_path / "raw" / "ibes_recddet_zai.csv")
     assert list(r["etext"]) == ["BUY"]
+
+
+def test_access_only_runs_and_reports_readable_views(tmp_path):
+    out = tmp_path / "acc.txt"
+    assert I.main(["--access-only"], db=FakeDb(), out=str(out), raw=str(tmp_path / "raw")) == 0
+    txt = out.read_text()
+    assert "ACCESS MAP" in txt   # pg_catalog queries fail on DuckDB and are reported as errors, never raised
