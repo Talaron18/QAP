@@ -26,10 +26,13 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 LIB = "comp_global_daily"
 FUNDA, SECD, COMPANY, NAMES = (f"{LIB}.{t}" for t in ("g_funda", "g_secd", "g_company", "g_names"))
 FUNDA_FIELDS = ["revt", "cogs", "ni", "act", "lct", "invt", "rect", "at", "lt", "ceq", "oancf"]
+# g_funda has no `ni` (probe 2026-11-28): any of these that exist are pulled as net-income stand-ins and listed in the probe
+NI_CANDIDATES = ["ib", "ibc", "ibcom", "nicon", "niadj", "pi", "xi", "ni"]
+SECURITY = f"{LIB}.g_security"
 SECD_FIELDS = ["prccd", "prchd", "prcld", "cshtrd", "cshoc"]
 FUNDA_KEYS = ["gvkey", "datadate", "fyear", "indfmt", "datafmt", "consol", "popsrc", "curcd"]
-SECD_KEYS = ["gvkey", "iid", "datadate", "tic", "isin", "exchg", "curcdd", "fic"]
-DEFAULT_WORDS = ["ZHIPU", "KNOWLEDGE ATLAS", "SENSETIME", "MINIMAX", "IFLYTEK", "IFLY TEK"]
+SECD_KEYS = ["gvkey", "iid", "datadate", "curcdd", "fic"]
+DEFAULT_WORDS = ["ZHIPU", "KNOWLEDGE ATLAS", "Z.AI", "HUAZHANG", "SENSETIME", "MINIMAX", "IFLYTEK", "IFLY TEK"]
 DEFAULT_TICS = ["2513", "02513", "20", "0020", "100", "0100", "002230"]
 FY_FROM, FY_TO = 2021, 2025
 SAFE = re.compile(r"^[A-Za-z0-9.\-^ ]{1,40}$")
@@ -66,17 +69,25 @@ def company_sql(words: list[str]) -> str:
     return f"select * from {COMPANY} where {cond} order by conm"
 
 
-def secd_ids_sql(gvkeys: list[str], tics: list[str], cols: list[str], start: str = "2018-01-01") -> str:
-    keys = [c for c in SECD_KEYS if c in cols and c != "datadate"]
+def security_sql(gvkeys: list[str], tics: list[str], cols: list[str]) -> str:
+    """g_security carries tic / isin / exchg; g_secd has no tic column."""
+    keys = [c for c in ("gvkey", "iid", "tic", "isin", "sedol", "exchg", "excntry", "secstat", "tpci", "dlrsni") if c in cols]
     gv = ", ".join(f"'{g}'" for g in check_safe(gvkeys, "gvkeys")) or "''"
     tl = ", ".join(f"'{t}'" for t in check_safe(tics, "tics"))
+    cond = f"gvkey in ({gv}) or tic in ({tl})" if "tic" in cols else f"gvkey in ({gv})"
+    return f"select {', '.join(keys)} from {SECURITY} where {cond} order by gvkey, iid"
+
+
+def secd_ids_sql(pairs: list[tuple[str, str]], cols: list[str], start: str = "2018-01-01") -> str:
+    keys = [c for c in SECD_KEYS if c in cols and c != "datadate"]
+    check_safe([x for p in pairs for x in p], "gvkey/iid")
+    cond = " or ".join(f"(gvkey = '{g}' and iid = '{i}')" for g, i in pairs) or "false"
     return (f"select {', '.join(keys)}, count(*) as n, min(datadate) as first_date, max(datadate) as last_date from {SECD} "
-            f"where datadate >= '{start}' and datadate <= current_date and (gvkey in ({gv}) or tic in ({tl})) "
-            f"group by {', '.join(keys)} order by gvkey, iid")
+            f"where datadate >= '{start}' and datadate <= current_date and ({cond}) group by {', '.join(keys)} order by gvkey, iid")
 
 
 def funda_sql(gvkeys: list[str], cols: list[str], fy_from: int = FY_FROM, fy_to: int = FY_TO) -> str:
-    sel = [f'"{c}"' for c in FUNDA_KEYS + FUNDA_FIELDS if c in cols]  # "at" is a keyword in some SQL dialects: quote every name
+    sel = [f'"{c}"' for c in dict.fromkeys(FUNDA_KEYS + FUNDA_FIELDS + NI_CANDIDATES) if c in cols]  # "at" is a keyword in some SQL dialects: quote every name
     gv = ", ".join(f"'{g}'" for g in check_safe(gvkeys, "gvkeys"))
     return (f"select {', '.join(sel)} from {FUNDA} where gvkey in ({gv}) and fyear between {int(fy_from)} and {int(fy_to)} "
             f"order by gvkey, fyear, datadate")
@@ -143,6 +154,11 @@ def main(argv=None, db=None, out="data/global_probe.txt", raw="data/raw") -> int
     fcols = columns(db, FUNDA, log) if ok[FUNDA] else None
     scols = columns(db, SECD, log) if ok[SECD] else None
     field_check(fcols, FUNDA_FIELDS, FUNDA, log)
+    if fcols is not None and "ni" not in fcols:
+        log("  net-income stand-ins present in g_funda: " + (" ".join(c for c in NI_CANDIDATES if c in fcols) or "none"))
+        log("  other income-like columns: " + " ".join(c for c in fcols if re.match(r"^(ni|ib|pi|xi|ebit|oi)", c))[:400])
+    if scols is not None:
+        log("  g_secd columns: " + " ".join(scols))
     field_check(scols, SECD_FIELDS, SECD, log)
 
     gvkeys: list[str] = []
@@ -161,17 +177,25 @@ def main(argv=None, db=None, out="data/global_probe.txt", raw="data/raw") -> int
         log("\n## 3. COMPANY SEARCH skipped: g_company not readable")
 
     pairs: list[tuple[str, str]] = []
-    if ok[SECD] and scols:
-        log(f"\n## 4. SECURITIES in {SECD} (matched gvkeys, or tickers {' '.join(a.tics)}; datadate >= 2018-01-01)")
-        sr = try_sql(db, secd_ids_sql(gvkeys, a.tics, scols))
-        if isinstance(sr, str):
-            log("  " + sr)
-        elif not len(sr):
-            log("  nothing found")
-        else:
-            log("\n".join(fmt_frame(sr)))
-            pairs = sorted({(str(r.gvkey), str(r.iid)) for r in sr.itertuples()})
-            log("  note: a numeric ticker such as 20 or 100 can belong to unrelated securities; keep only rows whose gvkey / name match the company")
+    log(f"\n## 4. SECURITIES: {SECURITY} (matched gvkeys, or tickers {' '.join(a.tics)}), then {SECD} date ranges")
+    sc = columns(db, SECURITY, log)
+    sec = try_sql(db, security_sql(gvkeys, a.tics, sc or ["gvkey", "iid"]))
+    if isinstance(sec, str):
+        log("  " + sec)
+    elif not len(sec):
+        log("  nothing found")
+    else:
+        log("\n".join(fmt_frame(sec)))
+        log("  note: a short numeric ticker such as 20 or 100 can belong to an unrelated security; keep only rows whose gvkey matches a company above")
+        extra = sorted({str(g) for g in sec["gvkey"]} - set(gvkeys))
+        if extra:
+            co2 = try_sql(db, f"select gvkey, conm, loc, fic, ipodate from {COMPANY} where gvkey in ({', '.join(repr(g) for g in check_safe(extra, 'gvkeys'))})")
+            log("  gvkeys found only by ticker (names):")
+            log("  " + co2 if isinstance(co2, str) else "\n".join(fmt_frame(co2)))
+        pairs = sorted({(str(r.gvkey), str(r.iid)) for r in sec.itertuples()})
+    if ok[SECD] and scols and pairs:
+        sr = try_sql(db, secd_ids_sql(pairs, scols))
+        log("  " + sr if isinstance(sr, str) else "\n".join(fmt_frame(sr)))
 
     fund = None
     if ok[FUNDA] and fcols and gvkeys:
@@ -185,7 +209,7 @@ def main(argv=None, db=None, out="data/global_probe.txt", raw="data/raw") -> int
             fund = None
         else:
             log("\n".join(fmt_frame(fund)))
-            nn = fund.groupby("gvkey")[[f for f in FUNDA_FIELDS if f in fund.columns]].count()
+            nn = fund.groupby("gvkey")[[f for f in dict.fromkeys(FUNDA_FIELDS + NI_CANDIDATES) if f in fund.columns]].count()
             log("  non-null count per gvkey and field (all format flavours pooled):")
             log("\n".join(fmt_frame(nn.reset_index())))
 

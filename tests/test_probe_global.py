@@ -21,16 +21,18 @@ class FakeDb:
                          "('900002', 'OTHER CO', 'USA', 'USA', null)")
         self.con.execute("create table comp_global_daily.g_names (gvkey varchar)")
         self.con.execute("create table comp_global_daily.g_funda (gvkey varchar, datadate date, fyear int, indfmt varchar, datafmt varchar, "
-                         "consol varchar, popsrc varchar, curcd varchar, revt double, cogs double, ni double, act double, lct double, "
-                         "invt double, rect double, \"at\" double, lt double, ceq double)")
+                         "consol varchar, popsrc varchar, curcd varchar, revt double, cogs double, act double, lct double, "
+                         "invt double, rect double, \"at\" double, lt double, ceq double, ib double)")
         self.con.execute("insert into comp_global_daily.g_funda values ('900001', '2024-12-31', 2024, 'INDL', 'HIST_STD', 'C', 'I', 'CNY', "
-                         "10, 4, -3, 9, 5, 1, 2, 20, 12, 8), ('900001', '2025-12-31', 2025, 'INDL', 'HIST_STD', 'C', 'I', 'CNY', "
-                         "12, 5, -4, 9, 6, 1, 2, 22, 14, 8)")
-        self.con.execute("create table comp_global_daily.g_secd (gvkey varchar, iid varchar, datadate date, tic varchar, isin varchar, "
-                         "exchg int, curcdd varchar, fic varchar, prccd double, prchd double, prcld double, cshtrd double, cshoc double, "
+                         "10, 4, 9, 5, 1, 2, 20, 12, 8, -3.5), ('900001', '2025-12-31', 2025, 'INDL', 'HIST_STD', 'C', 'I', 'CNY', "
+                         "12, 5, 9, 6, 1, 2, 22, 14, 8, -4.5)")
+        self.con.execute("create table comp_global_daily.g_secd (gvkey varchar, iid varchar, datadate date, "
+                         "curcdd varchar, fic varchar, prccd double, prchd double, prcld double, cshtrd double, cshoc double, "
                          "ajexdi double, trfd double)")
-        self.con.execute("insert into comp_global_daily.g_secd values ('900001', '01W', '2026-01-09', '2513', 'XX', 171, 'HKD', 'CHN', "
-                         "100, 105, 98, 1e6, 4e8, 1, 1)")
+        self.con.execute("insert into comp_global_daily.g_secd values ('900001', '01W', '2026-01-09', 'HKD', 'CHN', "
+                         "100, 105, 98, 1e6, 4e8, 1, 1), ('900003', '01W', '2026-01-09', 'HKD', 'CHN', 50, 51, 49, 1e5, 1e8, 1, 1)")
+        self.con.execute("create table comp_global_daily.g_security (gvkey varchar, iid varchar, tic varchar, isin varchar, exchg int)")
+        self.con.execute("insert into comp_global_daily.g_security values ('900001', '01W', '2513', 'XX', 171), ('900003', '01W', '2513', 'YY', 171)")
 
     def raw_sql(self, sql, date_cols=None):
         return self.con.execute(sql).fetchdf()
@@ -53,8 +55,9 @@ def test_full_run_and_extract(tmp_path):
     rc = G.main(["--extract"], db=FakeDb(), out=str(out), raw=str(tmp_path / "raw"))
     assert rc == 0
     txt = out.read_text()
-    assert "ZHIPU AI SYNTH" in txt and "requested fields present" in txt and "MISSING: oancf" in txt
+    assert "ZHIPU AI SYNTH" in txt and "requested fields present" in txt and "MISSING: ni oancf" in txt
+    assert "net-income stand-ins present in g_funda: ib" in txt and "gvkeys found only by ticker" in txt
     f = pd.read_parquet(tmp_path / "raw" / "global_funda.parquet")
-    assert list(f["fyear"]) == [2024, 2025]
+    assert list(f["fyear"]) == [2024, 2025] and list(f["ib"]) == [-3.5, -4.5]
     s = pd.read_parquet(tmp_path / "raw" / "global_secd.parquet")
-    assert len(s) == 1 and s["tic"].iloc[0] == "2513"
+    assert set(s["gvkey"]) == {"900001", "900003"}
