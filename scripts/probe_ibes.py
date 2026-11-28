@@ -156,11 +156,13 @@ def main(argv=None, db=None, out="data/ibes_probe.txt", raw="data/raw") -> int:
     ap.add_argument("--sedols", nargs="*", default=[], help="extra SEDOLs (the Global one is looked up automatically)")
     ap.add_argument("--isins", nargs="*", default=[])
     ap.add_argument("--gvkey", default=GVKEY, help="Compustat Global gvkey whose SEDOL / ISIN are used as cross-check keys")
+    ap.add_argument("--schema", default="ibes", help="schema holding ptgdet / recddet (the account is denied tr_ibes behind `ibes`; try ibescorp)")
     ap.add_argument("--access-only", action="store_true", help="only map access: every ibes view, the schemas behind them, and any other analyst / target / estimate relation you may read")
     ap.add_argument("--from", dest="start", default="2026-01-01", help="first announce date exported")
     ap.add_argument("--since", default="2025-10-01", help="first announce date of the identity search")
     a = ap.parse_args(argv)
-    check_safe([a.gvkey, a.start, a.since], "arguments")
+    check_safe([a.gvkey, a.start, a.since, a.schema], "arguments")
+    PTG, REC = f"{a.schema}.ptgdet", f"{a.schema}.recddet"
     if db is None:
         from qap.wrds_client import connect
         db = connect()
@@ -180,9 +182,9 @@ def main(argv=None, db=None, out="data/ibes_probe.txt", raw="data/raw") -> int:
         p.write_text("\n".join(lines) + "\n")
         return 0
     log("\n## 1. TABLES AND PERMISSION")
-    cat = try_sql(db, "select c.relname as tbl, c.relkind as kind, cast(c.reltuples as bigint) as approx_rows, has_schema_privilege(n.oid, 'USAGE') as usage_ok, "
+    cat = try_sql(db, f"select c.relname as tbl, c.relkind as kind, cast(c.reltuples as bigint) as approx_rows, has_schema_privilege(n.oid, 'USAGE') as usage_ok, "
                       "has_table_privilege(c.oid, 'SELECT') as select_ok from pg_class c join pg_namespace n on n.oid = c.relnamespace "
-                      "where n.nspname = 'ibes' and c.relkind in ('r', 'v', 'm') and c.relname ~* 'ptg|rec|(^|_)id|brok|name|ident' order by 1")
+                      "where n.nspname = '{a.schema}' and c.relkind in ('r', 'v', 'm') and c.relname ~* 'ptg|rec|(^|_)id|brok|name|ident|dly' order by 1")
     log("  " + cat if isinstance(cat, str) else ("\n".join(fmt_frame(cat)) if len(cat) else "  no matching ibes relation visible"))
     cols_of: dict[str, list[str]] = {}
     for t in (PTG, REC):
@@ -192,6 +194,10 @@ def main(argv=None, db=None, out="data/ibes_probe.txt", raw="data/raw") -> int:
             c = columns(db, t, log)
             if c:
                 cols_of[t] = c
+                dc = date_col(c)
+                if dc:
+                    mm = try_sql(db, f"select min({dc}) as first_date, max({dc}) as last_date, count(*) as n from {t}")
+                    log(f"  {t} coverage: " + (mm if isinstance(mm, str) else f"{mm['first_date'].iloc[0]} .. {mm['last_date'].iloc[0]}, {int(mm['n'].iloc[0]):,} rows"))
 
     log(f"\n## 2. IDENTIFIERS of gvkey {a.gvkey} in Compustat Global (cross-check keys)")
     ids: dict[str, list[str]] = {"sedol": list(a.sedols), "isin": list(a.isins)}
